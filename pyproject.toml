@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flux-hyprland-bridge"
+version = "0.1.0"
+description = "Hyprland -> Flux Keyboard (Polymath) app detection: app-specific profiles under Wayland/Hyprland"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { file = "LICENSE" }
+# stdlib only – keep this list empty
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest==9.2.0"]
+
+[project.scripts]
+flux-hyprland-bridge = "flux_hyprland_bridge.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"flux_hyprland_bridge.bridge" = ["mapping.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+addopts = "-ra"

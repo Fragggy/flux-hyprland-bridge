@@ -1,0 +1,71 @@
+# flux-hyprland-bridge (systemd user unit): Hyprland active window, window classes and keyboard layout -> Polymath's
+# Linux detection overrides, so app-specific Flux Keyboard profiles switch under Hyprland.
+#
+# Install location (see README): the package directory `flux_hyprland_bridge` is copied to
+#   ~/.local/lib/flux-hyprland-bridge/flux_hyprland_bridge/
+# and this file to ~/.config/systemd/user/. Then:
+#   systemctl --user daemon-reload
+#   flux-hyprland-bridge register      (once; click "Allow" in the Polymath window)
+#   systemctl --user enable --now flux-hyprland-bridge.service
+# The service never registers by itself; without a key it sends a desktop notification at most once per hour.
+#
+# Exit codes: 2 = invalid config/mapping, 3 = Polymath answered 403 (denied/banned) – neither is restarted.
+
+[Unit]
+Description=flux-hyprland-bridge (Hyprland -> Flux Keyboard app profiles)
+After=graphical-session.target
+PartOf=graphical-session.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Environment=PYTHONPATH=%h/.local/lib/flux-hyprland-bridge
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+# system python 3.12+, stdlib only; -P: do not put the working directory on sys.path
+ExecStart=/usr/bin/python3 -P -m flux_hyprland_bridge run
+WorkingDirectory=%h
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=2 3
+TimeoutStopSec=15
+
+# Hardening. Needed: Hyprland's sockets in $XDG_RUNTIME_DIR/hypr/<signature>/ (connected directly, no hyprctl
+# process; without HYPRLAND_INSTANCE_SIGNATURE in the user manager's environment the newest own instance is used),
+# the session D-Bus (secret-tool for the API key, notify-send), read access to Polymath's keys.json and TLS cert,
+# the optional config file, /proc of the own user (Polymath restart detection) and loopback (127.0.0.1, Polymath's
+# API). Writes only ~/.local/state/flux-hyprland-bridge (registration markers).
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+# ProtectSystem=strict does not cover /home – keep $HOME read-only; StateDirectory stays writable.
+ProtectHome=read-only
+StateDirectory=flux-hyprland-bridge
+StateDirectoryMode=0700
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+InaccessiblePaths=-%h/.ssh -%h/.gnupg
+# Add further private directories with a drop-in (`systemctl --user edit flux-hyprland-bridge.service`):
+#   [Service]
+#   InaccessiblePaths=-%h/Documents
+# Note: IPAddressAllow/IPAddressDeny are not enforced for systemd *user* units and are therefore not used. Inside this
+# sandbox the /proc/<pid>/exe link of Polymath is unreadable, so restart detection falls back to uid + process name.
+
+[Install]
+WantedBy=graphical-session.target

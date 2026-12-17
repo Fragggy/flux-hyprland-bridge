@@ -1,0 +1,19 @@
+# flux-hyprland-bridge configuration (optional) – copy to ~/.config/flux-hyprland-bridge/config.toml, mode 0600.
+# Without a file the defaults below apply.
+
+[bridge]
+debounce_ms = 150              # quiet time before a focus/layout change is sent (0–2000)
+send_processes = true          # window classes as Polymath's process list ("Associated Applications" picker)
+send_layout = true             # xkb layout (e.g. de, us+dvorak) as Polymath's input language
+# Privacy trade-off: true sends every window class to Polymath (locally), including web-app classes that contain
+# the site's domain (e.g. brave-example.org__-Default). Polymath is closed source and may store or forward them
+# (e.g. to the keyboard). Its "Associated Applications" picker offers the process list the bridge sends, so true is
+# needed to attach apps there. false = the mapping below is an allowlist: only mapped classes are sent; any other
+# app is reported as "flux-hyprland-bridge-other" and does not appear in the process list.
+send_unmapped = true
+
+[bridge.mapping]
+# Exact window class = process name sent to Polymath (merged over the package's mapping.toml).
+# Only needed when an association expects another name than the class, or as the allowlist (send_unmapped = false).
+"org.example.Chat" = "chat"
+"brave-example.org__-Default" = "example-webapp"

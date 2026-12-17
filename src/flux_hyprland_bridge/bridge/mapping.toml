@@ -1,0 +1,17 @@
+# Hyprland window class -> process name sent to Polymath (`updateActiveProcess`, `updateProcesses`).
+#
+# Default: the window class is sent unchanged. That is what Polymath's own X11 detection reads (WM_CLASS via xprop)
+# and what its official GNOME/KDE Wayland helpers send (`get_wm_class()` / `resourceClass`), and the process list we
+# send is what Polymath's "Associated Applications" picker offers – so a profile attached to an app through that
+# picker matches the class without any entry here.
+#
+# Entries are only needed where an existing association (e.g. a preset made on another OS) expects another name.
+# Polymath's built-in presets carry Windows executable names and macOS bundle IDs only, so there are no Linux
+# defaults. Keys are exact classes (web apps: `brave-<domain>__-Default`). Override or extend
+# in ~/.config/flux-hyprland-bridge/config.toml under [bridge.mapping].
+#
+# Example (synthetic):
+#   "org.example.Chat" = "chat"
+#   "brave-example.org__-Default" = "example-webapp"
+
+[classes]
