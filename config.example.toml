@@ -17,3 +17,9 @@ send_unmapped = true
 # Only needed when an association expects another name than the class, or as the allowlist (send_unmapped = false).
 "org.example.Chat" = "chat"
 "brave-example.org__-Default" = "example-webapp"
+
+[keyboard]
+# USB reconnect detection: when a listed device re-appears in /sys/bus/usb/devices (keyboard unplugged and plugged in
+# again), the bridge re-sends its full state. Matched by "VID:PID" only, never by the port. [] = detection off.
+usb_devices = ["3761:4015", "3761:0104"]   # the Flux keyboard and the second Flux USB device behind its hub
+reconnect_settle = 8                        # seconds the devices must be stable before the resend (0–60)

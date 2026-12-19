@@ -4,10 +4,13 @@ Rules:
 - connect the socket to the literal 127.0.0.1 (never resolve `localhost`), TLS verified against Polymath's pinned
   cert only, hostname check on with SNI/expected name `localhost` (the cert has DNS SANs only); keys.json + cert are re-read per request because Polymath regenerates the cert
   on expiry/IP change, and the cert bytes used are the bytes that were checked;
-- `User-Agent` is the app name (Polymath's app identity), `Authorization: Bearer <key>`;
+- `User-Agent` is the app name (Polymath's app identity), `Authorization: Bearer <key>`; a key store error while
+  reading the key becomes `KeyUnavailable` (a PolymathError, nothing sent);
 - one overall deadline per request (connect, handshake, send, response read), enforced by a watchdog;
 - logs contain method, path, status and error type only – never bodies, headers or keys; `http.client` debug output
-  stays off; errors are raised outside `except` blocks so no `__context__` (with headers/bodies) is attached.
+  stays off. One exception: a 403 on a path the caller allowlisted (`detail_paths`, never register) carries
+  `err.detail`, the sanitised, length-capped `message` of the answer (`error_detail`), so callers can log why
+  Polymath refused; errors are raised outside `except` blocks so no `__context__` (with headers/bodies) is attached.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ from flux_hyprland_bridge.polymath.errors import (
     BadRequest,
     Banned,
     Denied,
+    KeyUnavailable,
     NotFound,
     NotRunning,
     PolymathError,
@@ -41,6 +45,7 @@ from flux_hyprland_bridge.polymath.errors import (
     TlsError,
     Unauthorized,
 )
+from flux_hyprland_bridge.polymath.keystore import KeystoreError
 
 HOST = "127.0.0.1"  # literal loopback address for the socket, never resolved from "localhost"
 # Name used for SNI + hostname verification. Polymath's cert lists `localhost` and `127.0.0.1` as *DNS* SANs and has
@@ -53,6 +58,11 @@ MAX_RESPONSE_BYTES = 1 << 20
 _APP_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _KEY_RE = re.compile(r"[\x21-\x7e]{1,512}")  # printable ASCII, no whitespace (no header injection)
 _PATH_RE = re.compile(r"/[A-Za-z0-9/_.\-]*")
+REGISTER_PATH = "/authentication/register"
+DETAIL_MAX = 80  # error_detail(): max length of a logged Polymath error message
+_DETAIL_DROP_RE = re.compile(r"[^A-Za-z0-9 .,:;!?'()_\-]")
+_DETAIL_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-?]{20,}")
+_DETAIL_WORD_RE = re.compile(r"\w{4,}")
 
 log = logging.getLogger(__name__)
 
@@ -77,7 +87,8 @@ def message(data: Any) -> str | None:
 
 
 def retryable(error: BaseException) -> bool:
-    """False for errors that must never be retried automatically: 403 (`Denied`, `Banned`)."""
+    """False for a 403 (`Denied`, `Banned`): `Backoff` and the keep-alive never retry it (a registration 403 is never
+    retried at all)."""
     return not isinstance(error, Denied)
 
 
@@ -172,6 +183,7 @@ class PolymathClient:
         keys_path: Path | None = None,
         home: Path | None = None,
         timeout: float = DEFAULT_TIMEOUT,
+        detail_paths: frozenset[str] = frozenset(),
     ) -> None:
         if not valid_app_name(app_name):
             raise ValueError("app name must match [A-Za-z0-9._-]{1,64}")
@@ -180,6 +192,9 @@ class PolymathClient:
         self._keys_path = keys_path
         self._home = home
         self.timeout = timeout
+        # API paths whose 403 answers get a sanitised `detail` (error_detail) – an allowlist set by the caller;
+        # the register path never does.
+        self.detail_paths = detail_paths
 
     # --- public helpers -------------------------------------------------------------------------------------------
 
@@ -274,10 +289,18 @@ class PolymathClient:
             raise ProtocolError(status, reason="response too large")
         if 200 <= status < 300:
             return status, _decode(raw, content_type)
-        raise _http_error(status, raw)
+        detail = path in self.detail_paths and path != REGISTER_PATH
+        raise _http_error(status, raw, detail=detail, sent=body)
 
     def _key(self) -> str:
-        key = self._key_provider() if self._key_provider is not None else None
+        key: str | None = None
+        unavailable = False
+        try:
+            key = self._key_provider() if self._key_provider is not None else None
+        except KeystoreError:
+            unavailable = True
+        if unavailable:  # raised outside the except block; the keystore error text is fixed anyway
+            raise KeyUnavailable(reason="keyring not readable")
         if not key:
             raise Unauthorized(reason="no API key stored")
         if not valid_key(key):
@@ -350,17 +373,55 @@ def _decode(raw: bytes, content_type: str) -> Any:
     return text
 
 
-def _http_error(status: int, raw: bytes) -> PolymathError:
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _strings(v)]
+    if isinstance(value, (list, tuple)):
+        return [s for v in value for s in _strings(v)]
+    return []
+
+
+def error_detail(raw: bytes, sent: Any = None) -> str | None:
+    """A short, sanitised form of the `message` field of an error answer, for one WARNING line.
+
+    Only the JSON `message` string is used; characters outside ASCII letters, digits, space and `.,:;!?'()_-` become
+    `?`, runs of 20+ key/ID characters become `<id>` (keys, IDs) and the result is cut to `DETAIL_MAX` chars. A
+    message that contains a whole string of the request body (≥ 4 chars) or any word (≥ 4 chars) that occurs in a
+    request string – it may echo display text – is replaced by `unrecognised (len N)`.
+    """
+    data: Any = None
+    try:
+        data = json.loads(raw[:MAX_RESPONSE_BYTES].decode("utf-8", errors="replace"))
+    except ValueError:
+        data = None
+    text = message(data)
+    if not text:
+        return None
+    folded = text.casefold()
+    sent_folded = [s.casefold() for s in _strings(sent)]
+    words = _DETAIL_WORD_RE.findall(folded)
+    if any(len(s) >= 4 and s in folded for s in sent_folded) or any(w in s for w in words for s in sent_folded):
+        return f"unrecognised (len {len(text)})"  # may echo request content – only its length is logged
+    text = " ".join(_DETAIL_DROP_RE.sub("?", text).split())
+    text = _DETAIL_TOKEN_RE.sub("<id>", text)
+    return text if len(text) <= DETAIL_MAX else text[: DETAIL_MAX - 3] + "..."
+
+
+def _http_error(status: int, raw: bytes, *, detail: bool = False, sent: Any = None) -> PolymathError:
     if status == 400:
         return BadRequest(status)
     if status == 401:
         return Unauthorized(status)
     if status == 403:
-        # The body is inspected only to tell "banned" from "denied"; it is never logged or stored.
-        # Polymath's exact "banned" wording is not verified yet – match loosely.
-        if b"ban" in raw.lower():
-            return Banned(status)
-        return Denied(status)
+        # Polymath's exact "banned" wording is not verified yet – match loosely. Kept on purpose
+        # (2026-12-18): a narrower match (word boundaries, the `message` field only) could miss an unknown real
+        # wording, and a missed ban would be retried as a plain denial.
+        err: PolymathError = Banned(status) if b"ban" in raw.lower() else Denied(status)
+        if detail:  # allowlisted paths only; never the register answer
+            err.detail = error_detail(raw, sent)
+        return err
     if status == 404:
         return NotFound(status)
     return PolymathError(status)

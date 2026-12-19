@@ -34,7 +34,8 @@ TimeoutStopSec=15
 # Hardening. Needed: Hyprland's sockets in $XDG_RUNTIME_DIR/hypr/<signature>/ (connected directly, no hyprctl
 # process; without HYPRLAND_INSTANCE_SIGNATURE in the user manager's environment the newest own instance is used),
 # the session D-Bus (secret-tool for the API key, notify-send), read access to Polymath's keys.json and TLS cert,
-# the optional config file, /proc of the own user (Polymath restart detection) and loopback (127.0.0.1, Polymath's
+# the optional config file, /proc of the own user (Polymath restart detection), /sys/bus/usb/devices read-only
+# (keyboard replug detection; readable under PrivateDevices/ProtectKernelTunables) and loopback (127.0.0.1, Polymath's
 # API). Writes only ~/.local/state/flux-hyprland-bridge (registration markers).
 UMask=0077
 NoNewPrivileges=yes

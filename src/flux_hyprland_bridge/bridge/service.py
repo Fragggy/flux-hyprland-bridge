@@ -10,12 +10,14 @@ overrides (upstream README "Detection overrides"):
 
 Polymath discards these values 20 s after our last authenticated request, so the keep-alive (`auth/check` every 5 s)
 runs all the time. The full state is re-sent after every (re)connect, a detected Polymath restart (`RestartWatch`),
-a keep-alive gap of more than `RESEND_GAP` s on the boot clock (suspend/resume – the overrides are gone then) and
-after the key is accepted again.
+a keep-alive gap of more than `RESEND_GAP` s on the boot clock (suspend/resume – the overrides are gone then), a
+keyboard USB reconnect (`polymath.device.KeyboardWatch`, sysfs – the replugged keyboard may have lost the active app;
+not verified whether Polymath forwards an unchanged value again) and after the key is accepted again.
 
 Registration: the service never registers; `Registrar.ensure()` is re-checked every
 `REGISTRATION_RECHECK` s while the key is missing (notification at most hourly). A 403 is never retried: exit
-`EXIT_DENIED` (listed in the unit's `RestartPreventExitStatus`).
+`EXIT_DENIED` (listed in the unit's `RestartPreventExitStatus`). A keyring that is still locked at boot is waited
+for in-process (`keystore.KeystoreWait`, up to 15 min, then `EXIT_UNAVAILABLE` = 1 and a restart by systemd).
 
 Privacy: window titles never leave `bridge.hyprland`; class names and layouts are not
 logged either (web-app classes contain domains) – logs carry state changes, counts and mapped yes/no only.
@@ -37,8 +39,17 @@ from flux_hyprland_bridge import config as app_config
 from flux_hyprland_bridge.bridge import hyprland as hypr
 from flux_hyprland_bridge.bridge.mapping import ClassMap, MappingError
 from flux_hyprland_bridge.polymath.client import Backoff
-from flux_hyprland_bridge.polymath.errors import BadRequest, Denied, PolymathError, RegistrationRequired, Unauthorized
+from flux_hyprland_bridge.polymath.device import KeyboardWatch
+from flux_hyprland_bridge.polymath.errors import (
+    BadRequest,
+    Denied,
+    KeyUnavailable,
+    PolymathError,
+    RegistrationRequired,
+    Unauthorized,
+)
 from flux_hyprland_bridge.polymath.keepalive import KeepAlive
+from flux_hyprland_bridge.polymath.keystore import KeystoreError, KeystoreWait
 from flux_hyprland_bridge.polymath.registration import Registrar
 from flux_hyprland_bridge.polymath.restart import RestartWatch
 
@@ -46,6 +57,7 @@ log = logging.getLogger(__name__)
 
 APP = "flux-hyprland-bridge"
 EXIT_OK = 0
+EXIT_UNAVAILABLE = 1  # keyring still unreadable after keystore.KEYSTORE_WAIT s – restarted by systemd later
 EXIT_CONFIG = 2
 EXIT_DENIED = 3
 LOOP_TICK = 5.0
@@ -84,6 +96,7 @@ class BridgeService:
         finder: hypr.Finder = hypr.find_instance,
         hypr_request: Request = hypr.request,
         watch: RestartWatch | None = None,
+        keyboard: KeyboardWatch | None = None,
         keepalive_interval: float = 5.0,
         monotonic: Callable[[], float] = time.monotonic,
         clock_boot: Callable[[], float] = boottime,
@@ -94,6 +107,7 @@ class BridgeService:
         self.client = registrar.client
         self.classmap = classmap if classmap is not None else ClassMap(self.cfg.mapping)
         self.watch = watch if watch is not None else RestartWatch()
+        self.keyboard = keyboard  # None = no USB reconnect detection (main() builds it from [keyboard])
         self.debounce = self.cfg.debounce_ms / 1000.0
         self._request = hypr_request
         self._monotonic = monotonic
@@ -125,6 +139,7 @@ class BridgeService:
         self._active_mapped = False
         self._last_failure = ""
         self._warned: dict[str, float] = {}  # endpoint -> monotonic time of the last WARNING
+        self.keystore_wait = KeystoreWait("bridge service")
 
     # --- loop ---------------------------------------------------------------------------------------------------
 
@@ -163,6 +178,8 @@ class BridgeService:
         reason = self.watch.take()
         if reason is not None:
             self._request_resend(f"polymath restart ({reason})")
+        if self.keyboard is not None and self.keyboard.poll():
+            self._request_resend("keyboard reconnected")
         now = self._monotonic()
         self._refresh_due(now)
         if self.registered and not self.stop_event.is_set():
@@ -220,10 +237,24 @@ class BridgeService:
             return
         self._next_registration_check = now + REGISTRATION_RECHECK
         problem: PolymathError | None = None
+        keystore_unreadable = False
         try:
             self.registrar.ensure()  # never registers; notifies the user at most hourly
+        except KeyUnavailable:
+            keystore_unreadable = True
         except PolymathError as err:
             problem = err
+        except KeystoreError:
+            keystore_unreadable = True
+        if keystore_unreadable:  # keyring locked at boot: bounded in-process wait instead of a crash loop
+            next_check = self.keystore_wait.failed(now)
+            if next_check is None:
+                self.exit_code = EXIT_UNAVAILABLE
+                self.stop_event.set()
+            else:
+                self._next_registration_check = next_check
+            return
+        self.keystore_wait.ok()
         if problem is None:
             self.registered = True
             log.info("bridge service: API key accepted")
@@ -417,7 +448,9 @@ def main() -> int:
         log.error("bridge mapping invalid: %s", err)
     if classmap is None:
         return EXIT_CONFIG
-    service = BridgeService(Registrar(APP), cfg.bridge, classmap=classmap)
+    service = BridgeService(
+        Registrar(APP), cfg.bridge, classmap=classmap, keyboard=KeyboardWatch.from_config(cfg.keyboard)
+    )
 
     def handle(signum: int, frame: FrameType | None) -> None:
         service.stop()

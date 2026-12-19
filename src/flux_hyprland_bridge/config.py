@@ -1,6 +1,6 @@
 """Configuration: ``$XDG_CONFIG_HOME/flux-hyprland-bridge/config.toml`` (default ``~/.config/…``), optional.
 
-Only a ``[bridge]`` table is accepted (see ``config.example.toml``). The file is read through one ``O_NOFOLLOW``
+Only a ``[bridge]`` and a ``[keyboard]`` table are accepted (see ``config.example.toml``). The file is read through one ``O_NOFOLLOW``
 file descriptor and must be a regular file of at most 1 MiB, owned by the current user and not group/world-writable.
 Error messages name keys only, never values (the mapping may contain web-app domains).
 """
@@ -17,12 +17,13 @@ from pathlib import Path
 from typing import Any
 
 from flux_hyprland_bridge.bridge.settings import BridgeConfig, SettingsError, parse_bridge
+from flux_hyprland_bridge.polymath.device import KeyboardConfig, KeyboardSettingsError, parse_keyboard
 
 APP_DIR = "flux-hyprland-bridge"
 CONFIG_NAME = "config.toml"
 MAX_CONFIG_BYTES = 1 << 20
 
-__all__ = ["BridgeConfig", "Config", "ConfigError", "config_path", "load", "parse"]
+__all__ = ["BridgeConfig", "Config", "ConfigError", "KeyboardConfig", "config_path", "load", "parse"]
 
 
 class ConfigError(ValueError):
@@ -32,6 +33,7 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class Config:
     bridge: BridgeConfig = field(default_factory=BridgeConfig)
+    keyboard: KeyboardConfig = field(default_factory=KeyboardConfig)  # USB reconnect detection
     source: Path | None = None  # file the config was read from (None = defaults only)
 
 
@@ -88,23 +90,29 @@ def load(path: Path | None = None, environ: Mapping[str, str] | None = None) -> 
     if data is None:
         # raised outside the except block: the decoder message could quote file content
         raise ConfigError(f"{target}: not valid UTF-8 TOML")
-    return Config(bridge=parse(data).bridge, source=target)
+    cfg = parse(data)
+    return Config(bridge=cfg.bridge, keyboard=cfg.keyboard, source=target)
 
 
 def parse(data: Mapping[str, Any]) -> Config:
     """Validate an already decoded TOML document."""
-    unknown = set(data) - {"bridge"}
+    unknown = set(data) - {"bridge", "keyboard"}
     if unknown:
         raise ConfigError("top level: unknown key(s) " + ", ".join(sorted(unknown)))
-    table = data.get("bridge", {})
-    if not isinstance(table, dict):
-        raise ConfigError("[bridge]: must be a table")
+    tables: dict[str, Mapping[str, Any]] = {}
+    for name in ("bridge", "keyboard"):
+        table = data.get(name, {})
+        if not isinstance(table, dict):
+            raise ConfigError(f"[{name}]: must be a table")
+        tables[name] = table
     problem: str | None = None
     bridge: BridgeConfig | None = None
+    keyboard: KeyboardConfig | None = None
     try:
-        bridge = parse_bridge(table)
-    except SettingsError as err:
-        problem = str(err)
-    if bridge is None:
-        raise ConfigError(problem or "[bridge]: invalid")
-    return Config(bridge=bridge)
+        bridge = parse_bridge(tables["bridge"])
+        keyboard = parse_keyboard(tables["keyboard"])
+    except (SettingsError, KeyboardSettingsError) as err:
+        problem = str(err)  # fixed text with key names only
+    if bridge is None or keyboard is None:
+        raise ConfigError(problem or "config: invalid")
+    return Config(bridge=bridge, keyboard=keyboard)

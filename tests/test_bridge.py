@@ -15,11 +15,13 @@ from typing import Any
 
 import pytest
 from fake_hyprland import SIGNATURE, TITLE_MARK, FakeHyprland, client
+from fake_sysfs import FakeUsb
 
 from flux_hyprland_bridge import cli, config, doctor
 from flux_hyprland_bridge.bridge import hyprland as hypr
 from flux_hyprland_bridge.bridge import service as bsvc
 from flux_hyprland_bridge.bridge.mapping import ClassMap, MappingError, load_defaults, parse_table
+from flux_hyprland_bridge.polymath.device import KeyboardConfig, KeyboardWatch
 from flux_hyprland_bridge.polymath.errors import BadRequest, Denied
 from flux_hyprland_bridge.polymath.registration import Registrar
 from flux_hyprland_bridge.polymath.restart import RestartWatch
@@ -444,6 +446,40 @@ def test_resend_after_restart_reconnect_and_suspend_gap(
     assert len(_bodies(bridge_keys, ACTIVE)) == 4
 
 
+def test_resend_after_keyboard_usb_reconnect(
+    make_bridge: Callable[..., Any], bridge_keys: Any, fake_keystore: Any, hyprland: FakeHyprland, tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="flux_hyprland_bridge")
+    fake_keystore.keys[APP] = bridge_keys.add_app(APP)
+    service, clock = make_bridge()
+    usb = FakeUsb(tmp_path / "sys")
+    usb.keyboard()
+    service.keyboard = KeyboardWatch(KeyboardConfig().usb_devices, root=usb.root, settle=8.0, monotonic=clock.monotonic)
+    _connect(service)
+    service.step()
+    assert len(_bodies(bridge_keys, ACTIVE)) == 1
+
+    def run(seconds: float) -> None:
+        end = clock.mono + seconds
+        while clock.mono < end:
+            service.step()
+            clock.advance(1.0)
+
+    run(10)
+    usb.unplug_keyboard()
+    run(20)
+    usb.keyboard()
+    run(5)
+    assert len(_bodies(bridge_keys, ACTIVE)) == 1  # settle time first
+    run(10)
+    assert len(_bodies(bridge_keys, ACTIVE)) == 2 and len(_bodies(bridge_keys, PROCESSES)) == 2
+    assert len(_bodies(bridge_keys, LANGUAGE)) == 2
+    assert "re-sending state (keyboard reconnected)" in caplog.text
+    run(120)
+    assert len(_bodies(bridge_keys, ACTIVE)) == 2  # once per reconnect
+
+
 def test_unregistered_waits_then_sends_everything(
     make_bridge: Callable[..., Any], bridge_keys: Any, fake_keystore: Any, hyprland: FakeHyprland,
     no_real_helpers: list[tuple[str, str]],
@@ -492,6 +528,41 @@ def test_403_stops_and_400_is_not_retried(
     clock.advance(1)
     service.step()
     assert service.exit_code == bsvc.EXIT_DENIED and service.stop_event.is_set()
+
+
+def test_locked_keyring_at_boot_is_waited_for(
+    make_bridge: Callable[..., Any], bridge_keys: Any, fake_keystore: Any, hyprland: FakeHyprland,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="flux_hyprland_bridge")
+    fake_keystore.keys[APP] = bridge_keys.add_app(APP)
+    fake_keystore.unavailable = True
+    service, clock = make_bridge()
+    _connect(service)
+    for _ in range(60):  # 5 minutes locked: no crash, no exit
+        service.step()
+        clock.advance(bsvc.LOOP_TICK)
+    assert not service.registered and service.exit_code == bsvc.EXIT_OK and not service.stop_event.is_set()
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING and "keyring" in r.getMessage()]) == 1
+    fake_keystore.unavailable = False
+    for _ in range(13):
+        service.step()
+        clock.advance(bsvc.LOOP_TICK)
+    assert service.registered and _bodies(bridge_keys, ACTIVE)
+    assert bridge_keys.requests_to(REGISTER) == []
+
+
+def test_keyring_locked_too_long_exits_for_a_restart(
+    make_bridge: Callable[..., Any], bridge_keys: Any, fake_keystore: Any
+) -> None:
+    fake_keystore.unavailable = True
+    service, clock = make_bridge()
+    for _ in range(1000):
+        service.step()
+        if service.stop_event.is_set():
+            break
+        clock.advance(bsvc.LOOP_TICK)
+    assert service.exit_code == bsvc.EXIT_UNAVAILABLE == 1
 
 
 def test_transport_error_retries_with_backoff(

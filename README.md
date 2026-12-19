@@ -44,7 +44,9 @@ journalctl --user -u flux-hyprland-bridge.service -f
 ```
 
 Requirements: the Flux API enabled in Polymath's settings, `secret-tool` (libsecret) with an unlocked keyring for the
-API key, optionally `notify-send` for the "registration missing" notification.
+API key, optionally `notify-send` for the "registration missing" notification. If the keyring is still locked when
+the service starts (typical right after boot), it waits up to 15 min, then exits with code 1 and systemd restarts it.
+Exit codes 2 (invalid config/mapping) and 3 (403) are not restarted.
 
 Registration: Polymath identifies apps by their `User-Agent`; this service registers as `flux-hyprland-bridge` and
 stores the key in libsecret (`secret-tool lookup service flux-hyprland-bridge user api-key`). The **service never
@@ -74,6 +76,10 @@ it never prints class names or titles.
 - `send_unmapped` – see Privacy.
 - `[bridge.mapping]` – exact window class → name sent to Polymath. Usually not needed: Polymath matches the class
   the bridge sends. Defaults ship in `src/flux_hyprland_bridge/bridge/mapping.toml` (empty).
+- `[keyboard] usb_devices` – `"VID:PID"` list of the keyboard's USB devices (default: the Flux keyboard
+  `3761:4015` and the second Flux device `3761:0104`); when one of them re-appears in `/sys/bus/usb/devices` (replug)
+  the bridge re-sends its full state once the devices have been stable for `reconnect_settle` seconds (default 8).
+  `[]` turns this off.
 
 ## Privacy
 
@@ -106,6 +112,8 @@ Observed with Polymath 1.5 on Linux; the official docs may differ:
   `updateActiveProcess`). No API call lists the profiles' associated applications.
 - Polymath **ignores SIGTERM/SIGINT**; the bridge never signals it. A Polymath restart is detected through the
   keep-alive and the Polymath process start time in `/proc`, and the full state is re-sent.
+- **Keyboard replug:** Polymath offers no connection signal and keeps answering 2xx while the keyboard is replugged;
+  the bridge watches sysfs for the keyboard's USB devices instead (see `[keyboard]`).
 
 ## Development
 
